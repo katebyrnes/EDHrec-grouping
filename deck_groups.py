@@ -14,11 +14,21 @@ the probability that decks in that group play it. A group is then described by:
 
 The number of groups is chosen automatically with BIC.
 
+Two complementary views
+-----------------------
+  decks view     cluster DECKS into archetypes (the mixture model above)
+  packages view  cluster CARDS into packages: sets of cards that tend to show up
+                 together (phi correlation + average-linkage clustering). For each
+                 package we then measure how many decks "adopt" it (play at least
+                 half of it) vs. barely touch it, i.e. the "30% play it, 70% almost
+                 never do" shape, and which deck group adopts it.
+
 Usage
 -----
   python deck_groups.py --demo                    # synthetic data with planted groups
   python deck_groups.py --decks path/to/folder    # one .txt per deck, one card per line
                                                   # ("1 Sol Ring" / "1x Sol Ring" / "Sol Ring")
+  python deck_groups.py --demo --view packages    # only the package view
 Requires only numpy.
 """
 import argparse
@@ -61,8 +71,7 @@ def synthetic_decks(n=600, seed=0):
     decks = []
     for _ in range(n):
         d = {c for c in staples if rng.random() < 0.9}
-        k = rng.choice(4, p=[weights[0], weights[1], 0.0, weights[2]][:4]) if False else \
-            rng.choice(len(weights), p=weights)
+        k = rng.choice(len(weights), p=weights)
         if k < len(packages):
             pkg = list(packages.values())[k]
             d |= {c for c in pkg if rng.random() < 0.85}
@@ -173,13 +182,122 @@ def report(X, cards, K, pi, theta, R, min_in=0.5, max_out=0.10, top=25):
     print()
 
 
+# --------------------------------------------------------------------------- packages
+def find_packages(X, min_rate=0.03, max_rate=0.60, threshold=0.75, min_size=3):
+    """
+    Cluster CARDS into packages of co-occurring cards.
+
+    1. Keep only cards that are neither near-universal staples (> max_rate) nor
+       too rare to measure (< min_rate); staples correlate with nothing useful.
+    2. Similarity = phi correlation between card columns (negatives clipped to 0);
+       distance = 1 - similarity.
+    3. Average-linkage agglomerative clustering, merging until the closest pair of
+       clusters is farther apart than `threshold` (0.75 ~ average phi of 0.25).
+    4. Discard clusters smaller than `min_size`.
+
+    Returns a list of dicts: {"cols": [column indices], "cohesion": mean pairwise phi}.
+    """
+    rate = X.mean(0)
+    cand = np.where((rate >= min_rate) & (rate <= max_rate))[0]
+    n = len(cand)
+    if n < min_size:
+        return []
+
+    C = np.nan_to_num(np.corrcoef(X[:, cand].T))
+    D = 1.0 - np.clip(C, 0.0, 1.0)
+    np.fill_diagonal(D, np.inf)
+
+    members = {i: [i] for i in range(n)}
+    size = np.ones(n)
+    while len(members) > 1:
+        i, j = divmod(int(np.argmin(D)), n)
+        if D[i, j] > threshold:
+            break
+        # Lance-Williams update for average linkage: merge j into i
+        row = (size[i] * D[i] + size[j] * D[j]) / (size[i] + size[j])
+        D[i, :] = row
+        D[:, i] = row
+        D[i, i] = np.inf
+        D[j, :] = np.inf
+        D[:, j] = np.inf
+        members[i] += members.pop(j)
+        size[i] += size[j]
+
+    packages = []
+    for m in members.values():
+        if len(m) < min_size:
+            continue
+        sub = C[np.ix_(m, m)]
+        cohesion = (sub.sum() - len(m)) / (len(m) * (len(m) - 1))
+        packages.append({"cols": [int(cand[k]) for k in m], "cohesion": float(cohesion)})
+    return packages
+
+
+def report_packages(X, cards, packages, hard=None, adopt=0.5, ignore=0.15, top=25):
+    """
+    For each package, measure per-deck coverage (fraction of the package's cards
+    that the deck plays) and split decks into:
+        adopters      coverage >= `adopt`
+        non-adopters  coverage <= `ignore`
+        partial       everything in between
+    A clean "package" shows up as mostly adopters + non-adopters and few partials.
+    """
+    N = X.shape[0]
+    if not packages:
+        print("\nNo card packages found (try a higher --pkg-threshold).\n")
+        return
+
+    rows = []
+    for p in packages:
+        cov = X[:, p["cols"]].mean(1)
+        p["coverage"] = cov
+        p["adopters"] = cov >= adopt
+        p["ignorers"] = cov <= ignore
+        rows.append(p)
+    rows.sort(key=lambda p: -p["adopters"].mean())
+
+    print(f"\n{'#' * 72}\nCARD PACKAGES: {len(rows)} found "
+          f"(adopter = plays >= {adopt:.0%} of the package; non-adopter = <= {ignore:.0%})\n{'#' * 72}\n")
+
+    for n, p in enumerate(rows):
+        a, ig = p["adopters"], p["ignorers"]
+        partial = 1.0 - a.mean() - ig.mean()
+        print("=" * 72)
+        print(f"PACKAGE {n}: {len(p['cols'])} cards, cohesion (avg phi) {p['cohesion']:.2f}")
+        print(f"  adopters {a.mean():5.1%}  |  partial {partial:5.1%}  |  non-adopters {ig.mean():5.1%}")
+        if a.any():
+            print(f"  avg package coverage among adopters {p['coverage'][a].mean():.0%}, "
+                  f"among non-adopters {p['coverage'][ig].mean() if ig.any() else 0:.0%}")
+        if hard is not None:
+            parts = []
+            for k in np.unique(hard):
+                parts.append(f"G{k}: {a[hard == k].mean():.0%}")
+            print("  adoption by deck group:  " + "   ".join(parts))
+        print("-" * 72)
+        order = sorted(p["cols"], key=lambda j: -X[:, j].mean())
+        for j in order[:top]:
+            r_all = X[:, j].mean()
+            r_ad = X[a, j].mean() if a.any() else 0.0
+            r_no = X[~a, j].mean() if (~a).any() else 0.0
+            print(f"  {cards[j]:<32} all decks {r_all:4.0%}   adopters {r_ad:4.0%}   others {r_no:4.0%}")
+        if len(order) > top:
+            print(f"  ... and {len(order) - top} more")
+    print()
+
+
 # --------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--demo", action="store_true", help="use synthetic data")
     ap.add_argument("--decks", help="folder of .txt decklists")
+    ap.add_argument("--view", choices=["decks", "packages", "both"], default="both")
     ap.add_argument("--min-decks", type=int, default=5, help="ignore cards in fewer decks than this")
-    ap.add_argument("--max-k", type=int, default=8)
+    ap.add_argument("--max-k", type=int, default=8, help="max deck groups to try")
+    ap.add_argument("--pkg-threshold", type=float, default=0.75,
+                    help="max avg-linkage distance when merging cards (lower = tighter packages)")
+    ap.add_argument("--pkg-min-rate", type=float, default=0.03, help="ignore cards played in fewer decks")
+    ap.add_argument("--pkg-max-rate", type=float, default=0.60, help="ignore staples played in more decks")
+    ap.add_argument("--pkg-min-size", type=int, default=3)
     args = ap.parse_args()
 
     if args.demo:
@@ -190,8 +308,17 @@ def main():
         ap.error("pass --demo or --decks FOLDER")
 
     X, cards = to_matrix(decks, args.min_decks)
-    K, pi, theta, R = select_model(X, range(1, args.max_k + 1))
-    report(X, cards, K, pi, theta, R)
+
+    hard = None
+    if args.view in ("decks", "both"):
+        K, pi, theta, R = select_model(X, range(1, args.max_k + 1))
+        report(X, cards, K, pi, theta, R)
+        hard = R.argmax(1)
+
+    if args.view in ("packages", "both"):
+        pkgs = find_packages(X, args.pkg_min_rate, args.pkg_max_rate,
+                             args.pkg_threshold, args.pkg_min_size)
+        report_packages(X, cards, pkgs, hard=hard)
 
 
 if __name__ == "__main__":
